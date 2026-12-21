@@ -1,0 +1,21 @@
+[Unit]
+Description=Elmonium dashboard (http://<this-box>:8080)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=elm
+Group=elm
+WorkingDirectory=/opt/elm-online-tracker
+ExecStart=/opt/elm-online-tracker/.venv/bin/python -m elm_tracker.web
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/elm-online-tracker/data
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

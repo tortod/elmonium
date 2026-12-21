@@ -1,0 +1,43 @@
+/* Sign-in view. Uses the palette variables from styles.css, so it follows light/dark mode automatically. */
+.login-wrap { min-height: calc(100vh - 140px); display: grid; place-items: center; padding: 24px 0; }
+.login-card { width: 100%; max-width: 380px; padding: 28px 28px 22px; display: flex; flex-direction: column; gap: 14px; box-shadow: var(--shadow); }
+.login-brand { display: flex; justify-content: center; }
+.login-brand .brand-dot { width: 14px; height: 14px; }
+.login-card h1 { margin: 0 0 4px; font-size: 20px; font-weight: 650; text-align: center; }
+.login-field { display: flex; flex-direction: column; gap: 6px; color: var(--text-secondary); font-weight: 500; }
+.login-field input {
+  width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface-2); color: var(--text-primary); font-size: 15px;
+}
+.login-field input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.login-field input[aria-invalid="true"] { border-color: var(--critical); }
+.pw-row { position: relative; display: block; }
+.pw-row input { padding-right: 64px; }
+.pw-toggle {
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+  border: 0; background: none; color: var(--text-secondary); cursor: pointer; padding: 5px 8px; border-radius: 6px; font-size: 13px;
+}
+.pw-toggle:hover { background: var(--hover); color: var(--text-primary); }
+.login-check { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); cursor: pointer; }
+.login-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.login-error {
+  margin: 0; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--critical);
+  border-left-width: 3px; color: var(--text-primary); background: var(--surface-1);
+}
+.login-notice { margin: 0; color: var(--text-secondary); text-align: center; }
+.login-submit {
+  border: 0; border-radius: 8px; padding: 10px 14px; color: #fff;
+  background: var(--accent); background: color-mix(in srgb, var(--accent) 82%, #000); /* >= 4.5:1 with white */
+  font-weight: 600; font-size: 15px; cursor: pointer;
+}
+.login-submit:hover:not(:disabled) { filter: brightness(1.08); }
+.login-submit:disabled { opacity: .65; cursor: progress; }
+.login-help { margin: 2px 0 0; font-size: 12.5px; text-align: center; }
+.login-help code { background: var(--surface-2); padding: 1px 6px; border-radius: 4px; }
+@media (max-width: 420px) {
+  .login-wrap { min-height: auto; padding: 8px 0; place-items: start stretch; }
+  .login-card { max-width: none; padding: 20px 16px 16px; }
+}
+@media (forced-colors: active) {
+  .login-submit { border: 1px solid ButtonText; }
+}

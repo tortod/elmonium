@@ -1,0 +1,17 @@
+[Unit]
+Description=Elmonium - daily SQLite backup of the database (7 local copies + optional external disk)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=elm
+Group=elm
+WorkingDirectory=/opt/elm-online-tracker
+ExecStart=/usr/local/bin/elm-backup
+TimeoutStartSec=30min
+# Hardening. The leading '-' ignores /mnt/elm-backup when it does not exist (no backup disk configured).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/elm-online-tracker/data -/mnt/elm-backup

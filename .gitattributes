@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.sh text eol=lf
+deploy/elmctl text eol=lf
+*.service text eol=lf
+*.timer text eol=lf
+.env.example text eol=lf
+*.png binary
+*.ico binary
+*.jpg binary
+*.sqlite binary

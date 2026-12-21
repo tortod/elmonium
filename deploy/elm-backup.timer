@@ -1,0 +1,9 @@
+[Unit]
+Description=Elmonium - daily database backup (keeps 7 rolling copies)
+
+[Timer]
+OnCalendar=*-*-* 04:10
+Persistent=true
+
+[Install]
+WantedBy=timers.target

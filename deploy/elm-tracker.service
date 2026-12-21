@@ -1,0 +1,18 @@
+[Unit]
+Description=Elmonium - take one snapshot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=elm
+Group=elm
+WorkingDirectory=/opt/elm-online-tracker
+ExecStart=/opt/elm-online-tracker/.venv/bin/python -m elm_tracker.scraper
+TimeoutStartSec=10min
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/elm-online-tracker/data
+PrivateTmp=yes

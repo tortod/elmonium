@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# elm-backup - daily SQLite backup of the Elmonium database (run by elm-backup.service as user elm, 04:10).
+#
+#  1. Always: a consistent copy (sqlite3 .backup) in data/backups/elm-<weekday>.sqlite - 7 rolling copies.
+#  2. If ELM_BACKUP_DIR is set in .env (the external USB disk, e.g. /mnt/elm-backup/elm-backups) AND that disk is
+#     really mounted: also copy to $ELM_BACKUP_DIR/elm-YYYY-MM-DD.sqlite and keep the newest 60 there.
+#     Disk not plugged in / not mounted -> a warning in the log, nothing is written to the empty folder on the
+#     system disk, and the backup still counts as successful (exit 0).
+#
+# Run by hand:  sudo systemctl start elm-backup   then:  journalctl -u elm-backup -n 20
+set -euo pipefail
+APP=${ELM_APP:-/opt/elm-online-tracker}
+ENV_FILE="$APP/.env"
+ENVPY="$APP/deploy/envfile.py"
+KEEP_EXTERNAL=${ELM_BACKUP_KEEP:-60}
+
+log() { printf 'elm-backup: %s\n' "$*"; }
+getvar() { [ -f "$ENV_FILE" ] && python3 "$ENVPY" get "$ENV_FILE" "$1" 2>/dev/null || true; }
+
+# Mount point of a separate file system that holds $1 (walks up; prints nothing if that is only the system disk).
+# 'mountpoint' alone is not enough: inside elm-backup.service, ReadWritePaths= bind-mounts /mnt/elm-backup onto
+# itself, so it always looks mounted - even with the USB disk unplugged. A real disk has another device id than '/'.
+backup_mount_of() {
+  local p=$1 rootdev dev
+  rootdev=$(stat -c %d / 2>/dev/null) || return 1
+  while [ -n "$p" ] && [ "$p" != "/" ]; do
+    if mountpoint -q "$p" 2>/dev/null && dev=$(stat -c %d "$p" 2>/dev/null) && [ "$dev" != "$rootdev" ]; then
+      printf '%s\n' "$p"; return 0
+    fi
+    p=$(dirname "$p")
+  done
+  return 1
+}
+
+cd "$APP"
+DB=$(getvar ELM_DB_PATH); DB=${DB:-data/elm.sqlite}
+if [ ! -f "$DB" ]; then
+  log "no database yet at $APP/$DB - nothing to back up"
+  exit 0
+fi
+
+mkdir -p data/backups
+LOCAL="data/backups/elm-$(date +%a).sqlite"
+TMP="$LOCAL.tmp"
+rm -f "$TMP"
+if ! sqlite3 "$DB" ".backup '$TMP'"; then
+  rm -f "$TMP"; log "ERROR: sqlite3 .backup failed (disk full? see: df -h $APP)"; exit 1
+fi
+CHECK=$(sqlite3 "$TMP" 'PRAGMA quick_check;' 2>&1 || true)
+if [ "$CHECK" != "ok" ]; then
+  rm -f "$TMP"; log "ERROR: the new backup failed its integrity check: $CHECK"; exit 1
+fi
+mv -f "$TMP" "$LOCAL"
+chmod 600 "$LOCAL" 2>/dev/null || true
+log "local backup ok: $APP/$LOCAL ($(du -h "$LOCAL" | cut -f1))"
+
+EXT=$(getvar ELM_BACKUP_DIR)
+[ -n "$EXT" ] || exit 0
+case "$EXT" in /*) ;; *) log "WARNING: ELM_BACKUP_DIR must be an absolute path (got: $EXT) - skipped"; exit 0 ;; esac
+if ! MNT=$(backup_mount_of "$EXT"); then
+  log "WARNING: backup disk for $EXT is not mounted (unplugged?) - external copy skipped. Check: sudo elmctl doctor"
+  exit 0
+fi
+if ! mkdir -p "$EXT" 2>/dev/null || [ ! -w "$EXT" ]; then
+  log "ERROR: cannot write to $EXT on $MNT (read-only or wrong owner). Check: sudo elmctl doctor"; exit 1
+fi
+DEST="$EXT/elm-$(date +%F).sqlite"
+if ! cp -f "$LOCAL" "$DEST.tmp" || ! mv -f "$DEST.tmp" "$DEST"; then
+  rm -f "$DEST.tmp" 2>/dev/null || true
+  log "ERROR: copying to $DEST failed (disk full? see: df -h $MNT)"; exit 1
+fi
+log "external backup ok: $DEST"
+
+# Keep the newest $KEEP_EXTERNAL dated copies (names sort by date).
+shopt -s nullglob
+copies=("$EXT"/elm-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].sqlite)
+shopt -u nullglob
+n=${#copies[@]}
+if [ "$n" -gt "$KEEP_EXTERNAL" ]; then
+  for ((i = 0; i < n - KEEP_EXTERNAL; i++)); do
+    rm -f -- "${copies[$i]}"
+    log "removed old copy ${copies[$i]}"
+  done
+fi
+exit 0

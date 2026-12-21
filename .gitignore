@@ -1,0 +1,53 @@
+# --- secrets / credentials (never commit) ---
+.env
+.env.*
+!.env.example
+*.lwp
+cookies*
+*.cookies
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+
+# --- personal data: database, backups, browser recordings, exports ---
+data/
+*.sqlite
+*.sqlite*
+*.db
+*.db-journal
+*.har
+*.csv
+*.log
+logs/
+*.tgz
+*.tar.gz
+*.zip
+
+# --- Python ---
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+build/
+
+# --- Node / frontend (web_static/ build output IS committed on purpose) ---
+node_modules/
+*.tsbuildinfo
+frontend/dist/
+
+# --- editors / OS ---
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

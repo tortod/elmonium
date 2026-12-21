@@ -1,0 +1,447 @@
+#!/usr/bin/env bash
+# elmctl - one place to control the tracker on the Lenovo.
+#
+#   sudo elmctl status              show paused/running, interval, next and last run
+#   sudo elmctl pause               stop all collection (also stops a run in progress)
+#   sudo elmctl resume              start collecting again
+#   sudo elmctl interval <minutes>  how often to collect: 5 10 15 20 30 60 120 180 240 360 480 720 1440 (default 60)
+#   sudo elmctl run                 take one snapshot now (ignored while paused)
+#   sudo elmctl doctor              check everything (settings, timer, last runs, dashboard, backups, network)
+#   sudo elmctl admin-password      set the dashboard admin username and password (signs everyone out)
+#   sudo elmctl update              show how to install a newer version from GitHub
+#   sudo elmctl apply               re-apply settings from .env (used by install.sh)
+set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
+APP=${ELM_APP:-/opt/elm-online-tracker}
+SRC_HINT="~/elmonium"
+ENV_FILE="$APP/.env"
+ENVPY=${ELM_ENVPY:-$APP/deploy/envfile.py}
+APP_PY=${ELM_APP_PY:-$APP/.venv/bin/python}
+MIN_ADMIN_PW=10
+TIMER=${ELM_TIMER:-/etc/systemd/system/elm-tracker.timer}
+ALLOWED_INTERVALS="5 10 15 20 30 60 120 180 240 360 480 720 1440"
+SLEEP_TARGETS="sleep.target suspend.target hibernate.target hybrid-sleep.target"
+
+die() { echo "elmctl: $*" >&2; exit 1; }
+
+getvar() {
+  if [ -f "$ENVPY" ] && command -v python3 >/dev/null 2>&1; then
+    python3 "$ENVPY" get "$ENV_FILE" "$1" 2>/dev/null || true
+  else  # fallback for very old installs without envfile.py
+    { grep -E "^$1=" "$ENV_FILE" || true; } | tail -1 | cut -d= -f2- | tr -d "'\"" | tr -d '[:space:]'
+  fi
+}
+setvar() {
+  if [ -f "$ENVPY" ]; then
+    printf '%s' "$2" | python3 "$ENVPY" set "$ENV_FILE" "$1" || die "could not write $1 to $ENV_FILE"
+  elif grep -qE "^$1=" "$ENV_FILE"; then
+    sed -i -E "s|^$1=.*|$1=$2|" "$ENV_FILE"
+  else
+    printf '%s=%s\n' "$1" "$2" >> "$ENV_FILE"
+  fi
+  chown elm:elm "$ENV_FILE" 2>/dev/null || true; chmod 600 "$ENV_FILE"   # rewritten files belong to root
+}
+# Remove KEY from .env (envfile.py unset; sed fallback for an envfile.py without 'unset').
+unsetvar() {
+  if [ -f "$ENVPY" ] && python3 "$ENVPY" unset "$ENV_FILE" "$1" 2>/dev/null; then :
+  elif grep -qE "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" "$ENV_FILE" 2>/dev/null; then
+    sed -i -E "/^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=/d" "$ENV_FILE"
+  fi
+  chown elm:elm "$ENV_FILE" 2>/dev/null || true; chmod 600 "$ENV_FILE"
+}
+is_paused() { case "$(getvar ELM_PAUSED | tr '[:upper:]' '[:lower:]')" in 1|true|yes|on) return 0;; *) return 1;; esac; }
+interval() { local m; m=$(getvar ELM_INTERVAL_MINUTES); echo "${m:-60}"; }
+
+oncalendar() {
+  case "$1" in
+    5|10|15|20|30) echo "*:0/$1" ;;
+    60) echo "hourly" ;;
+    120|180|240|360|480|720) echo "*-*-* 0/$(($1 / 60)):00:00" ;;
+    1440) echo "daily" ;;
+    *) return 1 ;;
+  esac
+}
+
+write_timer() {
+  local m cal delay
+  m=$(interval)
+  cal=$(oncalendar "$m") || die "unsupported ELM_INTERVAL_MINUTES=$m (use $ALLOWED_INTERVALS)"
+  # random start delay: a few minutes, never more than a quarter of the interval
+  delay=$(( m * 60 / 4 )); [ "$delay" -gt 300 ] && delay=300
+  cat > "$TIMER" <<EOF
+[Unit]
+Description=Elmonium - take a snapshot every $m minutes (managed by elmctl - edit ELM_INTERVAL_MINUTES instead)
+
+[Timer]
+OnCalendar=$cal
+RandomizedDelaySec=$delay
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload
+}
+
+apply() {
+  write_timer
+  if is_paused; then
+    systemctl disable --now elm-tracker.timer >/dev/null 2>&1 || true
+    systemctl stop elm-tracker.service >/dev/null 2>&1 || true
+  else
+    systemctl enable elm-tracker.timer >/dev/null 2>&1
+    systemctl restart elm-tracker.timer
+  fi
+}
+
+db_path() {
+  local p; p=$(getvar ELM_DB_PATH); p=${p:-data/elm.sqlite}
+  case "$p" in /*) echo "$p" ;; *) echo "$APP/$p" ;; esac
+}
+
+status() {
+  local m; m=$(interval)
+  if is_paused; then echo "Collection: PAUSED  (resume with: sudo elmctl resume)"; else echo "Collection: active"; fi
+  echo "Interval:   every $m minutes"
+  systemctl list-timers elm-tracker.timer --all --no-pager 2>/dev/null | sed -n '1,2p' || true
+  echo "Last runs:"
+  sqlite3 -readonly "$(db_path)" \
+    "SELECT '  ' || started_at || '  ' || status || '  ' || n_online || ' online' FROM runs ORDER BY id DESC LIMIT 5;" \
+    2>/dev/null || echo "  (no database yet)"
+}
+
+# ------------------------------------------------------------------ doctor
+D_FAIL=0
+D_WARN=0
+ok()   { printf '  \342\234\223 %s\n' "$1"; }
+warn() { printf '  ! %s\n' "$1"; [ -z "${2:-}" ] || printf '      How to fix: %s\n' "$2"; D_WARN=$((D_WARN + 1)); }
+bad()  { printf '  \342\234\227 %s\n' "$1"; [ -z "${2:-}" ] || printf '      How to fix: %s\n' "$2"; D_FAIL=$((D_FAIL + 1)); }
+
+# "3 h 5 min" style age from seconds
+human_age() {
+  local s=$1
+  if [ "$s" -lt 120 ]; then echo "${s} s"
+  elif [ "$s" -lt 7200 ]; then echo "$((s / 60)) min"
+  elif [ "$s" -lt 172800 ]; then echo "$((s / 3600)) h $(((s % 3600) / 60)) min"
+  else echo "$((s / 86400)) days"; fi
+}
+
+# Nearest mount point at or above $1 that is a separate file system (another device than '/'). Exit 1 when the path
+# is only on the system disk. The device check also ignores bind mounts of a folder on the system disk (systemd's
+# ReadWritePaths= makes /mnt/elm-backup look like a mount point inside the backup service even when unplugged).
+backup_mount_of() {
+  local p=$1 rootdev dev
+  rootdev=$(stat -c %d / 2>/dev/null) || return 1
+  while [ -n "$p" ] && [ "$p" != "/" ]; do
+    if mountpoint -q "$p" 2>/dev/null && dev=$(stat -c %d "$p" 2>/dev/null) && [ "$dev" != "$rootdev" ]; then
+      printf '%s\n' "$p"; return 0
+    fi
+    p=$(dirname "$p")
+  done
+  return 1
+}
+
+# Age in seconds of the newest file matching a glob pattern in a directory; empty if none.
+newest_age() {
+  local dir=$1 pat=$2 newest
+  [ -d "$dir" ] || return 0
+  newest=$(find "$dir" -maxdepth 1 -type f -name "$pat" -printf '%T@\n' 2>/dev/null | sort -n | tail -1 || true)
+  [ -n "$newest" ] || return 0
+  echo $(( $(date +%s) - ${newest%.*} ))
+}
+
+# Example address from .env.example / the docs (*.example host) - not a real setting.
+is_placeholder_url() {
+  local h=${1#*://}; h=${h%%[/:?#]*}; h=$(printf '%s' "$h" | tr '[:upper:]' '[:lower:]')
+  case "$h" in example|*.example) return 0 ;; *) return 1 ;; esac
+}
+
+doctor_settings() {
+  echo "Settings ($ENV_FILE)"
+  if [ ! -f "$ENV_FILE" ]; then
+    bad "settings file missing" "run the wizard: cd $SRC_HINT && sudo bash deploy/setup.sh"
+    return 1
+  fi
+  local mode owner k
+  mode=$(stat -c %a "$ENV_FILE"); owner=$(stat -c %U "$ENV_FILE")
+  if [ "$mode" = "600" ] && [ "$owner" = "elm" ]; then ok "file is private (mode 600, owner elm)"
+  else bad "file permissions are $mode owner $owner (should be 600, elm)" "sudo chown elm:elm $ENV_FILE && sudo chmod 600 $ENV_FILE"; fi
+  # Only presence is checked - values are never printed.
+  for k in ELM_SITE_URL ELM_SITE_USERNAME ELM_SITE_PASSWORD; do
+    if [ -n "$(getvar "$k")" ]; then ok "$k is set"
+    else bad "$k is empty" "run the wizard again: cd $SRC_HINT && sudo bash deploy/setup.sh"; fi
+  done
+  if is_placeholder_url "$(getvar ELM_SITE_URL)"; then
+    bad "ELM_SITE_URL is still the example address, not the real Elmonium address" \
+      "run the wizard again and type the Elmonium address: cd $SRC_HINT && sudo bash deploy/setup.sh"
+  fi
+  case "$(getvar ELM_SITE_URL)" in
+    ''|http://*/|https://*/) ;;
+    *) bad "ELM_SITE_URL does not look like http(s)://.../ (with a trailing /)" \
+         "run the wizard again: cd $SRC_HINT && sudo bash deploy/setup.sh" ;;
+  esac
+  k=$(getvar ELM_ADMIN_PASSWORD_HASH)
+  case "$k" in
+    scrypt\$*) ok "ELM_ADMIN_PASSWORD_HASH is set (dashboard admin: $(u=$(getvar ELM_ADMIN_USER); echo "${u:-admin}"))" ;;
+    '') bad "ELM_ADMIN_PASSWORD_HASH is empty - nobody can sign in to the dashboard" "sudo elmctl admin-password" ;;
+    *) bad "ELM_ADMIN_PASSWORD_HASH is not a valid password hash" "sudo elmctl admin-password" ;;
+  esac
+  if [ -n "$(getvar ELM_SECRET_KEY)" ]; then ok "ELM_SECRET_KEY is set"
+  else bad "ELM_SECRET_KEY is empty - the dashboard cannot sign anyone in" "sudo elmctl admin-password"; fi
+  for k in ELM_WEB_USER ELM_WEB_PASSWORD; do
+    if python3 "$ENVPY" has "$ENV_FILE" "$k" 2>/dev/null || grep -qE "^$k=" "$ENV_FILE"; then
+      warn "old setting $k is still in the settings file (no longer used)" "sudo elmctl admin-password"
+    fi
+  done
+  return 0
+}
+
+doctor_collection() {
+  local m next st age err fails db
+  m=$(interval)
+  echo "Collection"
+  if oncalendar "$m" >/dev/null; then ok "interval: every $m minutes"
+  else bad "ELM_INTERVAL_MINUTES=$m is not supported" "sudo elmctl interval 60   (allowed: $ALLOWED_INTERVALS)"; fi
+  if is_paused; then
+    warn "collection is PAUSED - nothing contacts Elmonium" "sudo elmctl resume"
+  else
+    ok "collection is switched on"
+    if systemctl is-active --quiet elm-tracker.timer 2>/dev/null; then
+      next=$(systemctl show elm-tracker.timer -p NextElapseUSecRealtime --value 2>/dev/null || true)
+      ok "timer active, next run: ${next:-soon}"
+    else
+      bad "timer elm-tracker.timer is not running" "sudo elmctl apply"
+    fi
+  fi
+  db=$(db_path)
+  if [ ! -f "$db" ]; then
+    warn "no database yet ($db) - no snapshot has been taken" "sudo elmctl run"
+    return 0
+  fi
+  IFS='|' read -r st age err < <(sqlite3 -readonly -noheader -separator '|' "$db" \
+    "SELECT status, CAST(strftime('%s','now') - strftime('%s', started_at) AS INTEGER),
+            substr(replace(coalesce(error, ''), char(10), ' '), 1, 160)
+       FROM runs WHERE status != 'running' ORDER BY id DESC LIMIT 1;" 2>/dev/null || true) || true
+  if [ -z "${st:-}" ]; then
+    warn "no finished snapshot recorded yet" "sudo elmctl run"
+  else
+    age=${age:-0}
+    case "$st" in
+      ok) ok "last snapshot ok, $(human_age "$age") ago" ;;
+      login_failed|login_backoff)
+        bad "last snapshot: $st ($(human_age "$age") ago) - Elmonium rejected the username/password" \
+          "check the login on the Elmonium website in a browser, then run the wizard again: sudo bash deploy/setup.sh" ;;
+      *) bad "last snapshot: $st ($(human_age "$age") ago): ${err:-no details}" \
+          "details: journalctl -u elm-tracker -n 50 --no-pager   try again: sudo elmctl run" ;;
+    esac
+    if ! is_paused && [ "$age" -gt $((m * 60 * 3)) ]; then
+      warn "the last snapshot is older than 3 intervals" "journalctl -u elm-tracker -n 50 --no-pager ; sudo elmctl apply"
+    fi
+  fi
+  fails=$(sqlite3 -readonly "$db" "SELECT COUNT(*) FROM runs WHERE status IN ('error','login_failed','login_backoff')
+            AND started_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-1 day');" 2>/dev/null || echo 0)
+  if [ "${fails:-0}" -eq 0 ]; then ok "no failed snapshots in the last 24 h"
+  else warn "$fails failed snapshot(s) in the last 24 h" "sudo elmctl status ; journalctl -u elm-tracker --since -1d --no-pager"; fi
+}
+
+doctor_web() {
+  local port code i
+  port=$(getvar ELM_WEB_PORT); port=${port:-8080}
+  echo "Dashboard"
+  if systemctl is-active --quiet elm-web.service 2>/dev/null; then ok "elm-web.service is running"
+  else bad "elm-web.service is not running" "sudo systemctl restart elm-web ; journalctl -u elm-web -n 50 --no-pager"; fi
+  # Right after a restart the dashboard needs a few seconds: retry for up to ~20 s while there is no answer.
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$port/healthz" 2>/dev/null || true)
+    [ "${code:-000}" = "000" ] || break
+    [ "$i" -eq 10 ] || sleep 2
+  done
+  if [ "$code" != "200" ]; then
+    bad "http://127.0.0.1:$port/healthz does not answer (code ${code:-none})" "journalctl -u elm-web -n 50 --no-pager"
+    return 0
+  fi
+  ok "http://127.0.0.1:$port answers (/healthz)"
+  # A data endpoint without a session must say 401 (login required).
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$port/api/meta" 2>/dev/null || true)
+  case "$code" in
+    401) ok "the data is protected: the sign-in page asks for the admin login" ;;
+    200) warn "the dashboard shows data WITHOUT a login" "remove ELM_WEB_ALLOW_NO_AUTH from $ENV_FILE ; sudo systemctl restart elm-web" ;;
+    503) bad "the dashboard says the admin login is not configured" "sudo elmctl admin-password" ;;
+    *) bad "/api/meta answered with code ${code:-none}" "journalctl -u elm-web -n 50 --no-pager" ;;
+  esac
+}
+
+doctor_storage() {
+  local avail_kb db size age ext mnt
+  echo "Storage and backups"
+  avail_kb=$(df -Pk "$APP" 2>/dev/null | awk 'NR==2 {print $4}' || true); avail_kb=${avail_kb:-0}
+  if [ "$avail_kb" -lt 1048576 ]; then bad "only $((avail_kb / 1024)) MB free on the system disk" "free space: sudo apt clean ; check: sudo du -sh /var/log /opt/*"
+  elif [ "$avail_kb" -lt 5242880 ]; then warn "only $((avail_kb / 1048576)) GB free on the system disk" "sudo apt clean"
+  else ok "$((avail_kb / 1048576)) GB free on the system disk"; fi
+  db=$(db_path)
+  if [ -f "$db" ]; then size=$(du -h "$db" | cut -f1); ok "database size: $size"; fi
+  if systemctl is-active --quiet elm-backup.timer 2>/dev/null; then ok "daily backup timer is active (04:10)"
+  else bad "elm-backup.timer is not active" "sudo systemctl enable --now elm-backup.timer"; fi
+  age=$(newest_age "$APP/data/backups" 'elm-*.sqlite')
+  if [ -z "$age" ]; then warn "no local backup yet (the first one runs at 04:10)" "run one now: sudo systemctl start elm-backup"
+  elif [ "$age" -gt 180000 ]; then warn "newest local backup is $(human_age "$age") old" "journalctl -u elm-backup -n 20 --no-pager"
+  else ok "newest local backup: $(human_age "$age") ago"; fi
+  ext=$(getvar ELM_BACKUP_DIR)
+  if [ -z "$ext" ]; then
+    ok "external backup disk: not configured (optional)"
+  elif ! mnt=$(backup_mount_of "$ext"); then
+    warn "external backup disk is NOT mounted ($ext)" \
+      "plug the USB disk in, then: sudo mount -a ; sudo elmctl doctor. Still not mounted? sudo dmesg | tail -n 20 ; then run the wizard again and choose 'Change the backup disk'"
+  else
+    ok "external backup disk mounted at $mnt ($(df -h "$mnt" 2>/dev/null | awk 'NR==2 {print $4}' || true) free)"
+    age=$(newest_age "$ext" 'elm-*.sqlite')
+    if [ -z "$age" ]; then warn "no backup on the external disk yet" "sudo systemctl start elm-backup"
+    elif [ "$age" -gt 180000 ]; then warn "newest external backup is $(human_age "$age") old" "journalctl -u elm-backup -n 20 --no-pager"
+    else ok "newest external backup: $(human_age "$age") ago"; fi
+  fi
+}
+
+doctor_system() {
+  local ts ip ufw_state t state masked=0 sync
+  echo "System"
+  if command -v tailscale >/dev/null 2>&1; then
+    if ip=$(tailscale ip -4 2>/dev/null | head -1) && [ -n "$ip" ]; then ok "Tailscale connected: $ip"
+    else warn "Tailscale installed but not logged in" "sudo tailscale up"; fi
+  else
+    ok "Tailscale: not installed (optional - remote access from outside home)"
+  fi
+  if command -v ufw >/dev/null 2>&1; then
+    ufw_state=$(ufw status 2>/dev/null | head -1 || true)
+    case "$ufw_state" in
+      *inactive*) warn "firewall (ufw) is off" "run the wizard again and answer Yes at the firewall step" ;;
+      *active*) ok "firewall (ufw) is on" ;;
+      *) warn "could not read the firewall status" "sudo ufw status verbose" ;;
+    esac
+  else
+    warn "firewall (ufw) not installed" "sudo apt install ufw ; then run the wizard again"
+  fi
+  for t in $SLEEP_TARGETS; do
+    state=$(systemctl is-enabled "$t" 2>/dev/null || true)
+    [ "$state" = "masked" ] && masked=$((masked + 1))
+  done
+  if [ "$masked" -eq 4 ]; then ok "sleep / suspend / hibernate are disabled"
+  else warn "the computer may go to sleep" "sudo systemctl mask $SLEEP_TARGETS"; fi
+  sync=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)
+  if [ "$sync" = "yes" ]; then ok "clock is synchronised ($(timedatectl show -p Timezone --value 2>/dev/null || true))"
+  else warn "clock is not synchronised" "sudo timedatectl set-ntp true ; wait a minute ; timedatectl"; fi
+  ts=$(uptime -p 2>/dev/null || true); [ -z "$ts" ] || ok "running $ts"
+}
+
+doctor() {
+  D_FAIL=0; D_WARN=0
+  echo "elmctl doctor - $(date '+%Y-%m-%d %H:%M %Z')"
+  if doctor_settings; then
+    doctor_collection
+    doctor_web
+  fi
+  doctor_storage
+  doctor_system
+  echo
+  if [ "$D_FAIL" -eq 0 ] && [ "$D_WARN" -eq 0 ]; then echo "All good."
+  elif [ "$D_FAIL" -eq 0 ]; then echo "OK, with $D_WARN warning(s) (!) - see the hints above."
+  else echo "$D_FAIL problem(s) (✗) and $D_WARN warning(s) (!) - follow the 'How to fix' lines above."; fi
+  [ "$D_FAIL" -eq 0 ]
+}
+
+# ------------------------------------------------------------------ admin-password
+# Read a hidden line into the variable named $1 (prompt $2 on stderr). Works on a terminal and on a pipe (tests).
+read_hidden() {
+  local __v
+  if [ -t 0 ]; then IFS= read -r -s -p "$2" __v || true; echo >&2
+  else printf '%s' "$2" >&2; IFS= read -r __v || true; echo >&2; fi
+  printf -v "$1" '%s' "$__v"
+}
+
+admin_password() {
+  local cur user pw pw2 hash
+  [ -x "$APP_PY" ] || die "$APP_PY not found - install first: cd $SRC_HINT && sudo bash deploy/setup.sh"
+  cur=$(getvar ELM_ADMIN_USER); cur=${cur:-admin}
+  if [ -t 0 ]; then IFS= read -r -p "Admin username [$cur]: " user || true
+  else printf 'Admin username [%s]: ' "$cur" >&2; IFS= read -r user || true; echo >&2; fi
+  user=${user:-$cur}
+  # Same rule as the wizard (setup.sh valid_admin_user). Keeping an existing name is always allowed.
+  if [ "$user" != "$cur" ]; then
+    case "$user" in
+      *[!A-Za-z0-9._@-]*) die "the username may contain only letters, digits and . _ @ -" ;;
+    esac
+    [ "${#user}" -le 64 ] || die "the username is too long (max 64 characters)"
+  fi
+  while :; do
+    read_hidden pw "New admin password (at least $MIN_ADMIN_PW characters, not shown): "
+    if [ "${#pw}" -lt "$MIN_ADMIN_PW" ]; then
+      echo "Too short - use at least $MIN_ADMIN_PW characters." >&2
+      [ -t 0 ] && continue
+      die "password too short"
+    fi
+    read_hidden pw2 "Type it again: "
+    [ "$pw" = "$pw2" ] && break
+    echo "The two passwords are different - try again." >&2
+    [ -t 0 ] || die "passwords do not match"
+  done
+  pw2=""
+  # The password goes to the hasher on stdin (printf is a shell builtin: never in a process list).
+  hash=$(cd "$APP" && printf '%s\n' "$pw" | "$APP_PY" -B -m elm_tracker.passwords hash) || hash=""
+  pw=""
+  case "$hash" in scrypt\$*) ;; *) die "could not hash the password (is $APP complete? sudo bash deploy/setup.sh --update)" ;; esac
+  setvar ELM_ADMIN_USER "$user"
+  setvar ELM_ADMIN_PASSWORD_HASH "$hash"
+  hash=""
+  if [ -z "$(getvar ELM_SECRET_KEY)" ]; then
+    (cd "$APP" && "$APP_PY" -B -m elm_tracker.passwords secret) | python3 "$ENVPY" set "$ENV_FILE" ELM_SECRET_KEY \
+      || die "could not create ELM_SECRET_KEY"
+    chown elm:elm "$ENV_FILE" 2>/dev/null || true; chmod 600 "$ENV_FILE"
+  fi
+  unsetvar ELM_WEB_USER
+  unsetvar ELM_WEB_PASSWORD
+  systemctl restart elm-web.service || die "saved, but elm-web did not restart: journalctl -u elm-web -n 50 --no-pager"
+  echo "Admin login saved for user '$user'. Everyone who was signed in must sign in again."
+}
+
+update_hint() {
+  local src="$SRC_HINT"
+  [ -f "$APP/.install-source" ] && src=$(head -1 "$APP/.install-source")
+  echo "To install the newest version from GitHub (as your normal user, not root, for the git part):"
+  echo
+  echo "  cd $src && git pull && sudo bash deploy/setup.sh --update"
+  echo
+  echo "Your settings ($ENV_FILE) and collected data are kept."
+}
+
+main() {
+  local cmd=${1:-status}
+  [ "$(id -u)" -eq 0 ] || die "run with sudo, e.g.: sudo elmctl $cmd"
+  case "$cmd" in
+    doctor) doctor; return ;;
+    update) update_hint; return ;;
+  esac
+  [ -f "$ENV_FILE" ] || die "$ENV_FILE not found - run the wizard first: cd $SRC_HINT && sudo bash deploy/setup.sh"
+  case "$cmd" in
+    status) status ;;
+    pause)
+      setvar ELM_PAUSED true; apply
+      echo "Paused. Nothing will contact Elmonium until: sudo elmctl resume" ;;
+    resume)
+      setvar ELM_PAUSED false; apply
+      echo "Resumed."; status ;;
+    interval)
+      [ -n "${2:-}" ] || die "usage: elmctl interval <minutes>"
+      oncalendar "$2" >/dev/null || die "unsupported interval $2 (use $ALLOWED_INTERVALS)"
+      setvar ELM_INTERVAL_MINUTES "$2"; apply
+      echo "Interval set to every $2 minutes."; status ;;
+    run)
+      is_paused && die "collection is paused - 'sudo elmctl resume' first"
+      sudo -u elm sh -c "cd '$APP' && .venv/bin/python -m elm_tracker.scraper --now" ;;
+    apply) apply; status ;;
+    admin-password) admin_password ;;
+    *) sed -n '2,13p' "$0"; exit 1 ;;
+  esac
+}
+
+# Tests source this file with ELM_CTL_SOURCE_ONLY=1 to get the functions without running anything.
+if [ "${ELM_CTL_SOURCE_ONLY:-0}" = "1" ]; then return 0 2>/dev/null || exit 0; fi
+main "$@"
